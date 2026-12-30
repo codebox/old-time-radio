@@ -3,7 +3,12 @@ import { buildClock } from './clock.mjs';
 import type { Visualiser, VisualiserDataFactory } from './types.mjs';
 
 export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser {
-    const BACKGROUND_COLOUR = 'black';
+    const BACKGROUND_COLOUR = 'black',
+        // Speeds in the config are per 'tick'. Animations advance by elapsed time, so they
+        // run at the same speed whatever the refresh rate of the screen.
+        TICK_MILLIS = 1000 / 60,
+        // A longer gap than this is a pause (e.g. a hidden tab), not a slow frame.
+        MAX_FRAME_MILLIS = 250;
 
     let isStarted = false,
         elCanvas: HTMLCanvasElement,
@@ -14,15 +19,36 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
         snapshotMask: HTMLCanvasElement | null = null,
         foregroundGradient: CanvasGradient | null = null,
         frameId: number | null = null,
+        lastFrameTs: number | null = null,
         fadeOutTimeout: ReturnType<typeof setTimeout> | null = null,
         visualiserId = 'None';
 
     function updateCanvasSize() {
-        ratio = window.devicePixelRatio || 1;
+        const newWidth = elCanvas.offsetWidth,
+            newHeight = elCanvas.offsetHeight,
+            newRatio = window.devicePixelRatio || 1;
+        if (!newWidth || !newHeight) {
+            return; // the canvas is hidden while sleeping, this will be called again when it reappears
+        }
+        if (newWidth === width && newHeight === height && newRatio === ratio) {
+            return;
+        }
+
+        // Setting the size erases the canvas. Keep a stretched copy of the picture on show until the
+        // next frame is drawn (by us or by the snow machine) to avoid flickering during a resize.
+        const previous = document.createElement('canvas');
+        previous.width = elCanvas.width;
+        previous.height = elCanvas.height;
+        previous.getContext('2d')!.drawImage(elCanvas, 0, 0);
+
+        width = newWidth;
+        height = newHeight;
+        ratio = newRatio;
         snapshotMask = null;
         foregroundGradient = null;
-        elCanvas.width = (width = elCanvas.offsetWidth) * ratio;
-        elCanvas.height = (height = elCanvas.offsetHeight) * ratio;
+        elCanvas.width = width * ratio;
+        elCanvas.height = height * ratio;
+        ctx.drawImage(previous, 0, 0, elCanvas.width, elCanvas.height);
         ctx.scale(ratio, ratio);
         updateAnimation();
     }
@@ -101,7 +127,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             ctx.restore();
         }
 
-        return () => {
+        return (ticks: number) => {
             const cx = width / 2,
                 cy = height / 2,
                 maxRadius = Math.min(cx, cy),
@@ -114,7 +140,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 const v = Math.max(0, snapshotStopColour + snapshotStartColour * (1 - snapshot.distance / snapshotFadeOutDistance));
                 fillWedges(snapshot.wedges, snapshot.distance, -0.5, 'black');
                 fillWedges(snapshot.wedges, snapshot.distance, 0.5, makeRgb(v));
-                snapshot.distance += phonographConfig.snapshotSpeed;
+                snapshot.distance += phonographConfig.snapshotSpeed * ticks;
             }
             if (snapshots.length) {
                 fadeSnapshots(snapshotFadeOutDistance);
@@ -172,7 +198,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 .build();
         let step = 0;
 
-        return () => {
+        return (ticks: number) => {
             const startX = width > 500 ? 50 : 25,
                 endX = width - startX,
                 cy = height / 2;
@@ -215,7 +241,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 }
                 ctx.stroke();
             });
-            step += waveSpeed;
+            step += waveSpeed * ticks;
         };
     })();
 
@@ -240,7 +266,8 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             backgroundAlphaCalc = buildAlphaCalc(backgroundLoop),
             foregroundAlphaCalc = buildAlphaCalc(foregroundLoop);
 
-        let t = 0;
+        let t = 0,
+            ticksSinceHistoryAdded = 0;
 
         function buildAlphaCalc(loopConfig: { minAlpha: number; maxAlpha: number; offset: number }) {
             const { minAlpha, maxAlpha, offset } = loopConfig;
@@ -266,15 +293,23 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             });
         }
 
-        return () => {
+        return (ticks: number) => {
             const dataBuckets = audioData.get();
 
             clearCanvas();
-            history.push(dataBuckets);
-            if (history.length > historySize) {
-                history.shift();
+            // Add to the history once per tick, so that the trail lasts equally long on faster screens. In
+            // between, just refresh the newest entry. The threshold is below 1 to allow for uneven frame times.
+            ticksSinceHistoryAdded += ticks;
+            if (!history.length || ticksSinceHistoryAdded > 0.9) {
+                ticksSinceHistoryAdded = (ticksSinceHistoryAdded - 1) % 1;
+                history.push(dataBuckets);
+                if (history.length > historySize) {
+                    history.shift();
+                }
+            } else {
+                history[history.length - 1] = dataBuckets;
             }
-            t += 1;
+            t += ticks;
             if (!dataBuckets.length) {
                 return;
             }
@@ -313,7 +348,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
         };
     })();
 
-    const visualiserLookup: Record<string, () => void> = {
+    const visualiserLookup: Record<string, (ticks: number) => void> = {
         "None": () => {},
         "Spirograph": spirograph,
         "Oscillograph": oscillograph,
@@ -321,17 +356,24 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
     };
 
     function updateAnimation() {
-        if (isStarted && visualiserId !== 'None' && elCanvas.width && elCanvas.height) {
+        if (isStarted && visualiserId !== 'None' && width && height) {
             frameId ??= requestAnimationFrame(paint);
         } else if (frameId !== null) {
             cancelAnimationFrame(frameId);
             frameId = null;
+            lastFrameTs = null;
         }
     }
 
-    function paint() {
+    function paint(ts: number) {
+        const elapsedMillis = lastFrameTs === null ? TICK_MILLIS : ts - lastFrameTs,
+            ticks = elapsedMillis > MAX_FRAME_MILLIS ? 1 : elapsedMillis / TICK_MILLIS;
         frameId = null;
-        visualiserLookup[visualiserId]();
+        lastFrameTs = ts;
+        if (window.devicePixelRatio !== ratio) {
+            updateCanvasSize(); // moved to a different screen, which the ResizeObserver won't notice
+        }
+        visualiserLookup[visualiserId](ticks);
         updateAnimation();
     }
 
@@ -341,6 +383,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             ctx = elCanvas.getContext('2d', { alpha: false })!;
             updateCanvasSize();
             clearCanvas();
+            new ResizeObserver(updateCanvasSize).observe(elCanvas);
         },
         getVisualiserIds(): string[] {
             return Object.keys(visualiserLookup);
@@ -370,9 +413,6 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                     clearCanvas();
                 }, delayMillis);
             }
-        },
-        onResize() {
-            return updateCanvasSize;
         }
     };
 }

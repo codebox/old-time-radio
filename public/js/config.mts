@@ -3,6 +3,7 @@ export const config = {
         smoothing: 0.8,
         fftWindowSize: 1024
     },
+    // Visualiser speeds and rates are per 1/60 second, whatever the refresh rate of the screen
     visualiser: {
         fadeOutIntervalMillis: 2000,
         oscillograph: {

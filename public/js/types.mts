@@ -131,7 +131,6 @@ export type Visualiser = {
     setVisualiserId(id: string): void;
     start(): void;
     stop(delayMillis?: number): void;
-    onResize(): () => void;
 };
 
 export type AudioPlayer = {
