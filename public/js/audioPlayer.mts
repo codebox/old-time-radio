@@ -12,7 +12,7 @@ export function buildAudioPlayer(maxVolume: number, eventSource: EventSource): A
     const audio = new Audio(),
         SMOOTHING = config.audio.smoothing,
         FFT_WINDOW_SIZE = config.audio.fftWindowSize,
-        BUFFER_LENGTH = FFT_WINDOW_SIZE / 2;
+        frequencyData = new Uint8Array(FFT_WINDOW_SIZE / 2);
 
     let analyser: AnalyserNode | undefined,
         audioInitialised = false,
@@ -132,11 +132,8 @@ export function buildAudioPlayer(maxVolume: number, eventSource: EventSource): A
             }
         },
         getData(): Uint8Array {
-            const dataArray = new Uint8Array(BUFFER_LENGTH);
-            if (analyser) {
-                analyser.getByteFrequencyData(dataArray);
-            }
-            return dataArray;
+            analyser?.getByteFrequencyData(frequencyData);
+            return frequencyData;
         }
     };
 }

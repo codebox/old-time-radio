@@ -210,6 +210,7 @@ window.onload = () => {
 
     sleepTimer.on(EVENT_SLEEP_TIMER_DONE).ifState(STATE_PLAYING).then(() => {
         view.sleep();
+        visualiser.stop();
         tempMessageTimer.stop();
         messageManager.showSleeping();
         summaryManager.clear();
@@ -223,7 +224,6 @@ window.onload = () => {
                 } else {
                     model.selectedChannelId = model.track = model.playlist = null;
                     audioPlayer.stop();
-                    visualiser.stop();
                     view.hideDownloadLink();
                     view.setNoChannelSelected();
                     stateMachine.sleeping();
@@ -444,6 +444,7 @@ window.onload = () => {
 
     view.on(EVENT_WAKE_UP).ifState(STATE_GOING_TO_SLEEP).then(() => {
         view.wakeUp();
+        visualiser.start();
         audioPlayer.setVolume(model.volume);
         tempMessageTimer.startIfApplicable();
 

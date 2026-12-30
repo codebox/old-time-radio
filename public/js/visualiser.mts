@@ -10,14 +10,21 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
         ctx: CanvasRenderingContext2D,
         width: number,
         height: number,
+        ratio: number,
+        snapshotMask: HTMLCanvasElement | null = null,
+        foregroundGradient: CanvasGradient | null = null,
+        frameId: number | null = null,
         fadeOutTimeout: ReturnType<typeof setTimeout> | null = null,
-        visualiserId: string;
+        visualiserId = 'None';
 
     function updateCanvasSize() {
-        const ratio = window.devicePixelRatio || 1;
+        ratio = window.devicePixelRatio || 1;
+        snapshotMask = null;
+        foregroundGradient = null;
         elCanvas.width = (width = elCanvas.offsetWidth) * ratio;
         elCanvas.height = (height = elCanvas.offsetHeight) * ratio;
         ctx.scale(ratio, ratio);
+        updateAnimation();
     }
 
     function clearCanvas() {
@@ -44,124 +51,171 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 .withShuffling()
                 .build();
 
-        let startTs = clock.nowMillis(),
-            snapshots: { distance: number; data: { radius: number; startAngle: number; endAngle: number }[] }[] = [],
-            lastSnapshotTs = clock.nowMillis();
+        type Wedge = { radius: number; start: number; end: number; tipX: number; tipY: number };
+        const startTs = clock.nowMillis(),
+            snapshots: { distance: number; wedges: Wedge[] }[] = [];
+        let lastSnapshotTs = startTs;
+
+        // Trace the two sides of a one-pixel border as filled sectors. Offsetting the
+        // straight edges moves their intersection along the bisector of the wedge.
+        function fillWedges(wedges: Wedge[], distance: number, inset: number, colour: string) {
+            const cx = width / 2, cy = height / 2;
+            ctx.fillStyle = colour;
+            ctx.beginPath();
+            for (const wedge of wedges) {
+                const radius = wedge.radius + distance - inset;
+                if (radius <= Math.abs(inset)) {
+                    continue;
+                }
+                const angle = Math.asin(inset / radius);
+                if (wedge.start + angle >= wedge.end - angle) {
+                    continue;
+                }
+                const x = cx + inset * wedge.tipX, y = cy + inset * wedge.tipY;
+                ctx.moveTo(x, y);
+                ctx.arc(cx, cy, radius, wedge.start + angle, wedge.end - angle);
+                ctx.closePath();
+            }
+            ctx.fill();
+        }
+
+        // All snapshots share the same radial falloff. Apply it once to the flat
+        // greyscale wedges, before drawing the bright foreground.
+        function fadeSnapshots(distance: number) {
+            if (!snapshotMask) {
+                snapshotMask = document.createElement('canvas');
+                snapshotMask.width = elCanvas.width;
+                snapshotMask.height = elCanvas.height;
+                const mask = snapshotMask.getContext('2d')!,
+                    cx = width / 2, cy = height / 2;
+                mask.scale(ratio, ratio);
+                const fade = mask.createRadialGradient(cx, cy, minRadius / 2, cx, cy, distance);
+                fade.addColorStop(0, 'black');
+                fade.addColorStop(1, 'transparent');
+                mask.fillStyle = fade;
+                mask.fillRect(0, 0, width, height);
+            }
+            ctx.save();
+            ctx.resetTransform();
+            ctx.drawImage(snapshotMask, 0, 0);
+            ctx.restore();
+        }
 
         return () => {
             const cx = width / 2,
                 cy = height / 2,
-                maxRadius = Math.min(height, width) / 2,
-                now = clock.nowMillis();
+                maxRadius = Math.min(cx, cy),
+                now = clock.nowMillis(),
+                snapshotFadeOutDistance = maxRadius * phonographConfig.snapshotFadeOutFactor;
 
             clearCanvas();
 
-            const dataBuckets = audioData.get();
-
-            const anglePerBucket = Math.PI * 2 / dataBuckets.length;
-
-            const offset = Math.PI * 2 * (now - startTs) * phonographConfig.offsetRate,
-                createNewSnapshot = now - lastSnapshotTs > phonographConfig.snapshotIntervalMillis,
-                snapshotData: { radius: number; startAngle: number; endAngle: number }[] = [],
-                gradient = ctx.createRadialGradient(cx, cy, minRadius / 2, cx, cy, maxRadius);
-
-            gradient.addColorStop(0, makeRgb(phonographConfig.gradientStartColour));
-            gradient.addColorStop(1, makeRgb(phonographConfig.gradientStopColour));
-
-            if (createNewSnapshot) {
-                lastSnapshotTs = now;
+            for (const snapshot of snapshots) {
+                const v = Math.max(0, snapshotStopColour + snapshotStartColour * (1 - snapshot.distance / snapshotFadeOutDistance));
+                fillWedges(snapshot.wedges, snapshot.distance, -0.5, 'black');
+                fillWedges(snapshot.wedges, snapshot.distance, 0.5, makeRgb(v));
+                snapshot.distance += phonographConfig.snapshotSpeed;
+            }
+            if (snapshots.length) {
+                fadeSnapshots(snapshotFadeOutDistance);
+                while (snapshots.length && snapshots[0].distance >= snapshotFadeOutDistance) {
+                    snapshots.shift();
+                }
             }
 
-            const snapshotFadeOutDistance = maxRadius * phonographConfig.snapshotFadeOutFactor;
+            const dataBuckets = audioData.get(),
+                record = now - lastSnapshotTs > phonographConfig.snapshotIntervalMillis;
+            if (record) {
+                lastSnapshotTs = now;
+            }
+            if (!dataBuckets.length) {
+                return;
+            }
+            if (!foregroundGradient) {
+                foregroundGradient = ctx.createRadialGradient(cx, cy, minRadius / 2, cx, cy, maxRadius);
+                foregroundGradient.addColorStop(0, makeRgb(phonographConfig.gradientStartColour));
+                foregroundGradient.addColorStop(1, makeRgb(phonographConfig.gradientStopColour));
+            }
 
-            snapshots.forEach(snapshot => {
-                const v = Math.max(0, snapshotStopColour + snapshotStartColour * (1 - snapshot.distance / snapshotFadeOutDistance));
-                const snapshotGradient = ctx.createRadialGradient(cx, cy, minRadius / 2, cx, cy, snapshotFadeOutDistance);
-                snapshotGradient.addColorStop(0, makeRgb(0));
-                snapshotGradient.addColorStop(1, makeRgb(v));
-                ctx.beginPath();
-                ctx.strokeStyle = 'black';
-                ctx.fillStyle = snapshotGradient;
-                snapshot.data.forEach(data => {
-                    ctx.moveTo(cx, cy);
-                    ctx.arc(cx, cy, data.radius + snapshot.distance, data.startAngle, data.endAngle);
-                    ctx.lineTo(cx, cy);
-                });
-                ctx.fill();
-                ctx.stroke();
-            });
-
+            const anglePerBucket = Math.PI * 2 / dataBuckets.length,
+                offset = Math.PI * 2 * (now - startTs) * phonographConfig.offsetRate,
+                wedges: Wedge[] | null = record ? [] : null;
+            ctx.fillStyle = foregroundGradient;
             dataBuckets.forEach((value, i) => {
-                const startAngle = offset + anglePerBucket * i + gapTotal / dataBuckets.length,
-                    endAngle = offset + anglePerBucket * (i + 1),
+                const start = offset + anglePerBucket * i + gapTotal / dataBuckets.length,
+                    end = offset + anglePerBucket * (i + 1),
                     radius = minRadius + value * (maxRadius - minRadius);
-
-                ctx.fillStyle = gradient;
 
                 ctx.beginPath();
                 ctx.moveTo(cx, cy);
-                ctx.arc(cx, cy, radius, startAngle, endAngle);
-                ctx.lineTo(cx, cy);
+                ctx.arc(cx, cy, radius, start, end);
+                ctx.closePath();
                 ctx.fill();
 
-                if (createNewSnapshot) {
-                    snapshotData.unshift({ radius, startAngle, endAngle });
+                if (wedges) {
+                    const mid = (start + end) / 2, scale = 1 / Math.sin((end - start) / 2);
+                    wedges.push({ radius, start, end, tipX: Math.cos(mid) * scale, tipY: Math.sin(mid) * scale });
                 }
             });
 
-            snapshots.forEach(s => s.distance += phonographConfig.snapshotSpeed);
-            snapshots = snapshots.filter(s => s.distance < snapshotFadeOutDistance);
-
-            if (createNewSnapshot) {
-                snapshots.push({
-                    distance: 0,
-                    data: snapshotData
-                });
+            if (wedges) {
+                snapshots.push({ distance: 0, wedges });
             }
         };
     })();
 
-    let step = 0;
-
     const oscillograph = (() => {
-        const audioData = dataFactory.audioDataSource()
-            .withBucketCount(config.visualiser.oscillograph.bucketCount)
-            .withFiltering(5000)
-            .build();
+        const { bucketCount, waveSpeed, minWaveLightness } = config.visualiser.oscillograph,
+            audioData = dataFactory.audioDataSource()
+                .withBucketCount(bucketCount)
+                .withFiltering(5000)
+                .build();
+        let step = 0;
 
         return () => {
-            const WAVE_SPEED = config.visualiser.oscillograph.waveSpeed,
-                PADDING = width > 500 ? 50 : 25,
-                MIN_WAVE_LIGHTNESS = config.visualiser.oscillograph.minWaveLightness,
-                TWO_PI = Math.PI * 2,
-                startX = PADDING,
-                endX = width - PADDING;
-
-            const dataBuckets = audioData.get();
+            const startX = width > 500 ? 50 : 25,
+                endX = width - startX,
+                cy = height / 2;
 
             clearCanvas();
-            dataBuckets.forEach((v, i) => {
-                function calcY(x: number): number {
-                    const scaledX = TWO_PI * (x - startX) / (endX - startX);
-                    return (height / 2) + Math.sin(scaledX * (i + 1)) * v * height / 2;
-                }
+            if (endX <= startX) {
+                return;
+            }
+            audioData.get().forEach((v, i) => {
+                const frequency = i + 1,
+                    radians = 2 * Math.PI * frequency / (endX - startX),
+                    phase = step * frequency * radians,
+                    amplitude = v * cy,
+                    spacing = Math.floor((endX - startX) / (16 * frequency));
 
-                ctx.strokeStyle = `hsl(0,0%,${Math.floor(MIN_WAVE_LIGHTNESS + (100 - MIN_WAVE_LIGHTNESS) * (1 - v))}%)`;
+                ctx.strokeStyle = `hsl(0,0%,${Math.floor(minWaveLightness + (100 - minWaveLightness) * (1 - v))}%)`;
                 ctx.beginPath();
-                let first = true;
-
-                for (let x = startX; x < endX; x++) {
-                    const y = height - calcY(x - step * (i + 1));
-                    if (first) {
-                        ctx.moveTo(x, y);
-                        first = false;
+                let x = startX, y = cy + amplitude * Math.sin(phase);
+                ctx.moveTo(x, y);
+                if (spacing < 4) {
+                    // Keep the original samples for waves too short to benefit from curves.
+                    for (x = startX + 1; x < endX; x++) {
+                        ctx.lineTo(x, cy - amplitude * Math.sin((x - startX) * radians - phase));
                     }
-                    ctx.lineTo(x, y);
+                } else {
+                    // Match both the sine and its slope at each end of a cubic segment.
+                    // At 16 segments per cycle the interpolation error is below 0.007% of amplitude.
+                    let slope = -amplitude * radians * Math.cos(phase);
+                    while (x < endX - 1) {
+                        const nextX = Math.min(x + spacing, endX - 1),
+                            angle = (nextX - startX) * radians - phase,
+                            nextY = cy - amplitude * Math.sin(angle),
+                            nextSlope = -amplitude * radians * Math.cos(angle),
+                            dx = (nextX - x) / 3;
+                        ctx.bezierCurveTo(x + dx, y + slope * dx, nextX - dx, nextY - nextSlope * dx, nextX, nextY);
+                        x = nextX;
+                        y = nextY;
+                        slope = nextSlope;
+                    }
                 }
                 ctx.stroke();
             });
-
-            step = (step + WAVE_SPEED);
+            step += waveSpeed;
         };
     })();
 
@@ -203,8 +257,7 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 let direction = initialDirection;
                 p.forEach((value, i) => {
                     const xRadius = minRadius + (maxRadius - minRadius) * value;
-                    const alpha = alphaCalc(age, value);
-                    ctx.strokeStyle = `rgba(255,255,255,${alpha}`;
+                    ctx.globalAlpha = alphaCalc(age, value);
                     ctx.beginPath();
                     ctx.ellipse(cx, cy, xRadius, xRadius * aspectRatio, (angleDiff * i + t * rotBase * (i + 1) + age * value * rotationFactor) * direction, 0, Math.PI * 2);
                     ctx.stroke();
@@ -217,6 +270,15 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             const dataBuckets = audioData.get();
 
             clearCanvas();
+            history.push(dataBuckets);
+            if (history.length > historySize) {
+                history.shift();
+            }
+            t += 1;
+            if (!dataBuckets.length) {
+                return;
+            }
+
             const bucketCount = dataBuckets.length,
                 angleDiff = Math.PI * 2 / bucketCount,
                 cx = width / 2,
@@ -227,14 +289,27 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 fgMaxRadius = maxRadiusSize * smallestDimension,
                 fgMinRadius = minRadiusSize * smallestDimension;
 
-            history.push(dataBuckets);
-            if (history.length > historySize) {
-                history.shift();
+            // Every ellipse has 180-degree rotational symmetry about the canvas centre.
+            // Only copy pixels when rotation maps the backing bitmap exactly onto itself.
+            const w = elCanvas.width, h = elCanvas.height,
+                mirror = w === width * ratio && h === height * ratio && h > 1;
+            ctx.save();
+            if (mirror) {
+                ctx.beginPath();
+                ctx.rect(0, 0, width, Math.ceil(h / 2) / ratio);
+                ctx.clip();
             }
-
-            t += 1;
+            ctx.strokeStyle = 'white';
             drawHistory(cx, cy, bgMinRadius, bgMaxRadius, backgroundAlphaCalc, angleDiff, -1);
             drawHistory(cx, cy, fgMinRadius, fgMaxRadius, foregroundAlphaCalc, angleDiff, 1);
+            ctx.restore();
+            if (mirror) {
+                const rows = Math.floor(h / 2);
+                ctx.save();
+                ctx.setTransform(-1, 0, 0, -1, w, h);
+                ctx.drawImage(elCanvas, 0, 0, w, rows, 0, 0, w, rows);
+                ctx.restore();
+            }
         };
     })();
 
@@ -245,12 +320,19 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
         "Phonograph": phonograph
     };
 
-    function paint() {
-        if (isStarted) {
-            visualiserLookup[visualiserId]();
+    function updateAnimation() {
+        if (isStarted && visualiserId !== 'None' && elCanvas.width && elCanvas.height) {
+            frameId ??= requestAnimationFrame(paint);
+        } else if (frameId !== null) {
+            cancelAnimationFrame(frameId);
+            frameId = null;
         }
+    }
 
-        requestAnimationFrame(paint);
+    function paint() {
+        frameId = null;
+        visualiserLookup[visualiserId]();
+        updateAnimation();
     }
 
     return {
@@ -259,14 +341,17 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
             ctx = elCanvas.getContext('2d', { alpha: false })!;
             updateCanvasSize();
             clearCanvas();
-            paint();
         },
         getVisualiserIds(): string[] {
             return Object.keys(visualiserLookup);
         },
         setVisualiserId(id: string) {
             clearCanvas();
+            if (id !== 'Phonograph') {
+                snapshotMask = null;
+            }
             visualiserId = id;
+            updateAnimation();
         },
         start() {
             if (fadeOutTimeout) {
@@ -274,11 +359,14 @@ export function buildVisualiser(dataFactory: VisualiserDataFactory): Visualiser 
                 fadeOutTimeout = null;
             }
             isStarted = true;
+            updateAnimation();
         },
         stop(delayMillis = 0) {
             if (!fadeOutTimeout) {
                 fadeOutTimeout = setTimeout(() => {
                     isStarted = false;
+                    updateAnimation();
+                    snapshotMask = null;
                     clearCanvas();
                 }, delayMillis);
             }
